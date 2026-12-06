@@ -804,3 +804,7 @@ docker-compose up --build
 ---
 
 Built with Python, OpenSearch, and open-source ML models.
+
+## License and security
+
+MIT licensed, see [LICENSE](LICENSE). The security model, local demo defaults and how to harden them for a real deployment are in [SECURITY.md](SECURITY.md).
