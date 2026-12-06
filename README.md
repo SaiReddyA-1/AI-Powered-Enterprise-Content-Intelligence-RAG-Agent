@@ -1,15 +1,63 @@
 # Enterprise Content Intelligence
 
-### AI-Powered RAG Platform for Enterprise Document Intelligence
+**Ask questions across your company documents and get answers that cite the exact source file and page.**
 
-A production-ready, fully dockerized AI system that ingests enterprise documents of any format, builds a searchable vector knowledge base with intelligent metadata classification, and delivers grounded answers with source citations. Runs entirely locally except LLM inference (Groq API).
+A dockerized RAG platform: it ingests documents in many formats, classifies them, indexes them in OpenSearch, and answers questions with a Groq-hosted LLM. Everything runs locally except LLM inference.
+
+### What it does
+
+- Ingests PDF, DOCX, Markdown, CSV, XLSX, XLS, TXT, JSON, XML and images (OCR via Tesseract for scans)
+- Classifies every document by type, department and quality score (folder path, filename, content regex, then LLM discovery)
+- Indexes page-aware chunks with BAAI/bge-large-en-v1.5 embeddings in an OpenSearch HNSW index
+- Answers in a Streamlit chat with source citations and confidence scores, using retrieval plus cross-encoder reranking and a Groq LLM
+- Routes analytics, file-specific, folder, extension and semantic questions differently
+- Reprocesses only new, modified or deleted files on restart
+
+### Highlights
+
+| Highlight | What it means | Where |
+|-----------|---------------|-------|
+| **Incremental manifest** | Tracks every file's state; restart with no changes takes ~4 s (200 files: ~90 s first run) | [Incremental Processing](#incremental-processing--file-manifest) |
+| **SHA-256 dedup** | Content hash is the `document_id`, so identical content is not ingested twice | [Stage 1](#stage-1-repository-scanner) |
+| **Grounded answers with citations** | Answers come from retrieved chunks and name the source files, with confidence scores | [Online Query Pipeline](#online-query-pipeline-deep-dive) |
+| **In-memory fallback** | If OpenSearch is unavailable, search falls back to numpy cosine similarity | [Reliability](#reliability--fault-tolerance) |
+| **Sized 4 TB design** | A reasoned scale-out design (a design, not a measured run) | [Scaling to 4 TB](#scaling-to-4-tb) |
+
+---
+
+## Architecture
+
+> Full interactive architecture diagram available in [`architecture.mmd`](architecture.mmd) (Mermaid format - render with GitHub, VS Code Mermaid plugin, or [mermaid.live](https://mermaid.live))
+
+```
+OFFLINE PIPELINE (runs on startup - incremental via File Manifest)
+┌──────────────┐   ┌──────────┐   ┌─────┐   ┌───────────┐   ┌─────────┐   ┌──────────┐   ┌────────────┐
+│  Repository  │──>│ Document │──>│ OCR │──>│ Triage AI │──>│ Chunker │──>│ Embedder │──>│ OpenSearch │
+│   Scanner    │   │  Parser  │   │     │   │           │   │         │   │          │   │   Index    │
+└──────┬───────┘   └──────────┘   └─────┘   └───────────┘   └─────────┘   └──────────┘   └────────────┘
+       │            PDF/DOCX/MD   Conditional  Type+Dept+     Page-aware   BAAI/bge-large    HNSW+kNN
+       │            per-page text on low text   Quality        recursive     1024 dims        cosine
+       v
+┌──────────────┐
+│ File Manifest│  Tracks new/modified/deleted/unchanged files
+│  (JSON)      │  SHA-256 content hashing · Atomic writes
+└──────────────┘
+
+ONLINE PIPELINE (per query)
+┌────────────┐   ┌──────────────┐   ┌───────────────┐   ┌──────────┐   ┌─────────┐   ┌───────────────┐
+│ User Query │──>│ Intent Parse │──>│ Hybrid Search │──>│ Reranker │──>│  LLM    │──>│ Answer +      │
+│            │   │ + Embed      │   │ Vector + Meta  │   │CrossEnc. │   │ (Groq)  │   │ Citations     │
+└────────────┘   └──────────────┘   └───────────────┘   └──────────┘   └─────────┘   └───────────────┘
+                 Metadata filters   Top 15 candidates    Top 5 best   3-layer context  Source files
+                 folder/ext/type    kNN + term filters   query-chunk   unified prompt   + confidence
+```
 
 ---
 
 ## Table of Contents
 
-- [Key Capabilities](#key-capabilities)
 - [Architecture](#architecture)
+- [Key Capabilities](#key-capabilities)
 - [Tech Stack](#tech-stack)
 - [Quick Start](#quick-start)
 - [Dashboard Pages](#dashboard-pages)
@@ -48,35 +96,6 @@ A production-ready, fully dockerized AI system that ingests enterprise documents
 
 ---
 
-## Architecture
-
-> Full interactive architecture diagram available in [`architecture.mmd`](architecture.mmd) (Mermaid format - render with GitHub, VS Code Mermaid plugin, or [mermaid.live](https://mermaid.live))
-
-```
-OFFLINE PIPELINE (runs on startup - incremental via File Manifest)
-┌──────────────┐   ┌──────────┐   ┌─────┐   ┌───────────┐   ┌─────────┐   ┌──────────┐   ┌────────────┐
-│  Repository  │──>│ Document │──>│ OCR │──>│ Triage AI │──>│ Chunker │──>│ Embedder │──>│ OpenSearch │
-│   Scanner    │   │  Parser  │   │     │   │           │   │         │   │          │   │   Index    │
-└──────┬───────┘   └──────────┘   └─────┘   └───────────┘   └─────────┘   └──────────┘   └────────────┘
-       │            PDF/DOCX/MD   Conditional  Type+Dept+     Page-aware   BAAI/bge-large    HNSW+kNN
-       │            per-page text on low text   Quality        recursive     1024 dims        cosine
-       v
-┌──────────────┐
-│ File Manifest│  Tracks new/modified/deleted/unchanged files
-│  (JSON)      │  SHA-256 content hashing · Atomic writes
-└──────────────┘
-
-ONLINE PIPELINE (per query)
-┌────────────┐   ┌──────────────┐   ┌───────────────┐   ┌──────────┐   ┌─────────┐   ┌───────────────┐
-│ User Query │──>│ Intent Parse │──>│ Hybrid Search │──>│ Reranker │──>│  LLM    │──>│ Answer +      │
-│            │   │ + Embed      │   │ Vector + Meta  │   │CrossEnc. │   │ (Groq)  │   │ Citations     │
-└────────────┘   └──────────────┘   └───────────────┘   └──────────┘   └─────────┘   └───────────────┘
-                 Metadata filters   Top 15 candidates    Top 5 best   3-layer context  Source files
-                 folder/ext/type    kNN + term filters   query-chunk   unified prompt   + confidence
-```
-
----
-
 ## Tech Stack
 
 | Component | Technology | Details |
@@ -106,8 +125,8 @@ ONLINE PIPELINE (per query)
 
 1. **Clone the repository**
    ```bash
-   git clone https://github.com/Navyasri-V/AI-POWERED_ENTERPRISE_CONTENT_INTELLIGANCE_USING_RAG.git
-   cd AI-POWERED_ENTERPRISE_CONTENT_INTELLIGANCE_USING_RAG
+   git clone https://github.com/SaiReddyA-1/AI-Powered-Enterprise-Content-Intelligence-RAG-Agent.git
+   cd AI-Powered-Enterprise-Content-Intelligence-RAG-Agent
    ```
 
 2. **Configure environment**
@@ -165,7 +184,7 @@ When you first open `http://localhost:8501`, Streamlit initializes the backend v
 | Streamlit framework | 2-3s | Python compilation |
 | **Total first load** | **10-20s** | **Cached after first visit** |
 
-All subsequent page navigations are instant - models stay in memory for the session lifetime.
+Models stay in memory for the session, so later page navigations do not reload them.
 
 ---
 
@@ -605,7 +624,7 @@ The system is designed with a clean separation between the pipeline and the LLM 
 
 | Component | Current | Bedrock Equivalent |
 |-----------|---------|-------------------|
-| LLM Provider | Groq API (Llama 3.3 70B) | Amazon Bedrock (Claude, Llama, Titan) |
+| LLM Provider | Groq API (Llama 3.3 70B) | Amazon Bedrock (hosted foundation models, e.g. Llama, Titan) |
 | LLM Client | `groq` Python SDK | `boto3` Bedrock Runtime |
 | Embedding Model | Local SentenceTransformer | Amazon Titan Embeddings or keep local |
 | Vector Database | Self-hosted OpenSearch | Amazon OpenSearch Service (managed) |
@@ -629,8 +648,8 @@ response = client.chat.completions.create(model=settings.GROQ_MODEL_NAME, ...)
 import boto3
 client = boto3.client("bedrock-runtime", region_name="us-east-1")
 response = client.invoke_model(
-    modelId="anthropic.claude-3-sonnet-20240229-v1:0",
-    body=json.dumps({"messages": [...], "max_tokens": 4096}),
+    modelId="<bedrock-model-id>",  # any Bedrock-hosted foundation model
+    body=json.dumps({...}),        # request body format depends on the model family
 )
 ```
 
@@ -663,7 +682,7 @@ Replace `services/processing/ocr.py` Tesseract calls with Textract API:
 
 | Component | Approximate Cost |
 |-----------|-----------------|
-| Bedrock Claude Sonnet (per 1M tokens) | ~$3 input / ~$15 output |
+| Bedrock foundation model (per 1M tokens) | Varies by model; a mid-tier model is roughly ~$3 input / ~$15 output |
 | OpenSearch Service (single-node) | ~$70-150/month |
 | ECS Fargate (1 vCPU, 4GB) | ~$35/month |
 | S3 storage (10GB) | ~$0.25/month |
@@ -784,4 +803,4 @@ docker-compose up --build
 
 ---
 
-Built with Python, OpenSearch, and open-source ML models. Designed for enterprise-grade document intelligence.
+Built with Python, OpenSearch, and open-source ML models.
