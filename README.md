@@ -2,6 +2,8 @@
 
 **Ask questions across your company documents and get answers that cite the exact source file and page.**
 
+**Walkthrough video (2:13): [watch on Google Drive](https://drive.google.com/file/d/1BHoSx4x4dSbsEoxoNffbmr13K5k7L8kf/view?usp=sharing)**
+
 A dockerized RAG platform: it ingests documents in many formats, classifies them, indexes them in OpenSearch, and answers questions with a Groq-hosted LLM. Everything runs locally except LLM inference.
 
 ### What it does
